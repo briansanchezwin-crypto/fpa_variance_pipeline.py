@@ -17,8 +17,51 @@ COLUMN_MAP = {
 }
 # ==============================================================================
 
-# --- 2. LOAD & CLEAN EXCEL DATA ---
-df = pd.read_excel(INPUT_FILE).rename(columns=COLUMN_MAP)
+# --- 2. AUTO-DETECT THE RIGHT TAB & LOAD DATA ---
+expected_cols = [
+    "Month",
+    "OP1_Rev ($M)",
+    "OP2_Rev ($M)",
+    "Actual_Rev ($M)",
+    "COGS ($M)",
+    "OPEX ($M)",
+]
+
+excel_file = pd.ExcelFile(INPUT_FILE)
+df = None
+
+for sheet in excel_file.sheet_names:
+  temp_df = excel_file.parse(sheet).rename(columns=COLUMN_MAP)
+  if all(col in temp_df.columns for col in expected_cols):
+    df = temp_df[expected_cols].copy()
+    print(f"Loaded data from tab: '{sheet}'")
+    break
+
+if df is None:
+  raise ValueError(
+      f"Could not find required columns {expected_cols} on any tab in"
+      f" '{INPUT_FILE}'. Tabs checked: {excel_file.sheet_names}"
+  )
+
+# Drop blank rows & remove any pre-existing "Total" rows so numbers don't double
+df = df.dropna(subset=["Month"])
+df = df[
+    ~df["Month"]
+    .astype(str)
+    .str.strip()
+    .str.lower()
+    .isin(["total", "fy total", "grand total", "ytd total"])
+]
+
+
+def clean_currency(series):
+  s = series.fillna(0).astype(str).str.strip()
+  s = s.replace({"-": "0", "--": "0", "": "0", "nan": "0", "None": "0"})
+  is_neg = s.str.startswith("(") & s.str.endswith(")")
+  s = s.str.replace(r"[\$,\(\)]", "", regex=True).str.strip()
+  vals = pd.to_numeric(s, errors="coerce").fillna(0.0)
+  return np.where(is_neg, -vals, vals)
+
 
 num_cols = [
     "OP1_Rev ($M)",
@@ -28,14 +71,7 @@ num_cols = [
     "OPEX ($M)",
 ]
 for col in num_cols:
-  df[col] = (
-      df[col]
-      .astype(str)
-      .str.replace("$", "", regex=False)
-      .str.replace(",", "", regex=False)
-      .str.strip()
-      .astype(float)
-  )
+  df[col] = clean_currency(df[col])
 
 
 def safe_pct(num, denom):
@@ -79,21 +115,21 @@ total_row = pd.DataFrame([{
     "COGS ($M)": tot_cogs,
     "OPEX ($M)": tot_opex,
     "Var vs OP1 ($M)": tot_act - tot_op1,
-    "Var vs OP1 (%)": round(((tot_act - tot_op1) / tot_op1) * 100, 2)
-    if tot_op1
-    else 0.0,
+    "Var vs OP1 (%)": (
+        round(((tot_act - tot_op1) / tot_op1) * 100, 2) if tot_op1 else 0.0
+    ),
     "Var vs OP2 ($M)": tot_act - tot_op2,
-    "Var vs OP2 (%)": round(((tot_act - tot_op2) / tot_op2) * 100, 2)
-    if tot_op2
-    else 0.0,
+    "Var vs OP2 (%)": (
+        round(((tot_act - tot_op2) / tot_op2) * 100, 2) if tot_op2 else 0.0
+    ),
     "COGS (% of Rev)": round((tot_cogs / tot_act) * 100, 2) if tot_act else 0.0,
     "Gross Profit ($M)": tot_gp,
     "Gross Margin (%)": round((tot_gp / tot_act) * 100, 2) if tot_act else 0.0,
     "OPEX (% of Rev)": round((tot_opex / tot_act) * 100, 2) if tot_act else 0.0,
     "Operating Income ($M)": tot_oi,
-    "Operating Margin (%)": round((tot_oi / tot_act) * 100, 2)
-    if tot_act
-    else 0.0,
+    "Operating Margin (%)": (
+        round((tot_oi / tot_act) * 100, 2) if tot_act else 0.0
+    ),
     "Revenue MoM (%)": None,
 }])
 
@@ -115,7 +151,6 @@ with pd.ExcelWriter(output_excel, engine="openpyxl") as writer:
 
   last_row = ws.max_row
   for r in range(2, last_row + 1):
-    # Live Excel formulas so managers can audit cells directly
     ws[f"G{r}"] = f"=D{r}-B{r}"
     ws[f"H{r}"] = f"=IFERROR((G{r}/B{r})*100, 0)"
     ws[f"I{r}"] = f"=D{r}-C{r}"
@@ -132,7 +167,7 @@ with pd.ExcelWriter(output_excel, engine="openpyxl") as writer:
         ws[f"{col_let}{r}"] = f"=SUM({col_let}2:{col_let}{last_row-1})"
 
     for col in ["B", "C", "D", "E", "F", "G", "I", "L", "O"]:
-      ws[f"{col}{r}"].number_format = "$#,##0"
+      ws[f"{col}{r}"].number_format = "$#,##0.00"
     for col in ["H", "J", "K", "M", "N", "P", "Q"]:
       if ws[f"{col}{r}"].value is not None:
         ws[f"{col}{r}"].number_format = '0.00"%"'
@@ -149,4 +184,5 @@ with pd.ExcelWriter(output_excel, engine="openpyxl") as writer:
     ws.column_dimensions[col[0].column_letter].width = max(max_len + 4, 14)
 
 print(f"Report exported to: {output_excel}")
+
 
